@@ -306,3 +306,41 @@ test('reopening after cancelling a queued date check clears its loading state', 
   );
   assert.equal(app.requests.filter(([name]) => name === 'getTrip').length, 0);
 });
+
+test('midnight date clamping discards cached route results so stale rows do not remain in the matrix', async () => {
+  const staleRow = {
+    date: '11/10/2026',
+    train: '38',
+    departure: '18:00',
+    arrival: '10:00',
+    coaches: [
+      { id: '116', class: '1', type: 'Sleeping Coach', air: 'Air Coach', count: 4, prices: [] },
+    ],
+  };
+  const app = await dashboard({
+    now: '2026-10-10T18:00:00Z',
+    saved: {
+      railWatch: {
+        schema: 2,
+        route,
+        from: '2026-10-10',
+        through: '2026-10-11',
+        data: [staleRow],
+        dataFilter: 'all',
+        lastCheck: '2026-10-10T12:00:00Z',
+        routeResults: {
+          [JSON.stringify([route.origin.id, route.destination.id, 'all'])]: {
+            origin: route.origin.id,
+            destination: route.destination.id,
+            filter: 'all',
+            data: [staleRow],
+            lastCheck: '2026-10-10T12:00:00Z',
+          },
+        },
+      },
+    },
+  });
+  assert.equal(app.elements.from.value, '2026-10-11');
+  assert.match(app.elements.matrix.innerHTML, /No data for these dates/);
+  assert.doesNotMatch(app.elements.matrix.innerHTML, /Train 38/);
+});

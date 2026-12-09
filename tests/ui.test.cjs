@@ -524,3 +524,120 @@ test('alert selection handles empty and single-train lists and synchronizes exte
   assert.equal(app.elements.alertTrainPicker.open, false);
   assert.equal(all.checked, true);
 });
+
+test('normal multi-date polling refreshes all dates after reopening, advances lastCheck, and recovers overdue timers on visibilitychange or resume', async () => {
+  let seatCount = 1;
+  let app;
+  let timeMs = Date.parse('2026-10-13T05:00:00Z');
+  const setNow = (ms) => {
+    timeMs = ms;
+    app?.setTime(new Date(ms).toISOString());
+  };
+  const responses = (endpoint, params) => {
+    if (endpoint === 'getStation')
+      return [{ stationId: '1', stationNameEn: 'Origin station', stationNameTh: '' }];
+    if (endpoint === 'getTrip')
+      return [
+        { tripId: params.dateStart, trainNo: '38', departureTime: '18:00', arrivalTime: '10:00' },
+      ];
+    setNow(timeMs + (params.tripId === '14/10/2026' ? 2000 : 4000));
+    return {
+      results: [
+        {
+          coachId: '116',
+          coachClass: '1',
+          coachSeatTypeEn: 'Sleeping Coach',
+          coachAirTypeEn: 'Air Coach',
+          availableSeatCount: seatCount,
+          coachSeats: [],
+        },
+      ],
+    };
+  };
+  app = await dashboard({
+    now: new Date(timeMs).toISOString(),
+    responses,
+    saved: {
+      railWatch: {
+        schema: 2,
+        route,
+        from: '2026-10-14',
+        through: '2026-10-15',
+        interval: '300000',
+        data: [],
+      },
+    },
+  });
+  await app.elements.launcher.onclick();
+  await app.elements.refresh.onclick();
+  assert.equal(app.elements.statusText.textContent, 'Last check 12:00');
+  assert.equal(app.memory.railWatch.lastCheck, '2026-10-13T05:00:06.000Z');
+
+  setNow(Date.parse('2026-10-13T05:01:00Z'));
+  const reopened = await dashboard({
+    now: new Date(timeMs).toISOString(),
+    saved: app.memory,
+    responses(endpoint, params) {
+      if (endpoint === 'getStation')
+        return [{ stationId: '1', stationNameEn: 'Origin station', stationNameTh: '' }];
+      if (endpoint === 'getTrip')
+        return [
+          { tripId: params.dateStart, trainNo: '38', departureTime: '18:00', arrivalTime: '10:00' },
+        ];
+      timeMs += 1000;
+      reopened.setTime(new Date(timeMs).toISOString());
+      return {
+        results: [
+          {
+            coachId: '116',
+            coachClass: '1',
+            coachSeatTypeEn: 'Sleeping Coach',
+            coachAirTypeEn: 'Air Coach',
+            availableSeatCount: seatCount,
+            coachSeats: [],
+          },
+        ],
+      };
+    },
+  });
+  await reopened.elements.launcher.onclick();
+  assert.equal(reopened.elements.nextCheckText.textContent, 'Next 12:05:06');
+  reopened.requests.length = 0;
+  seatCount = 7;
+  timeMs = Date.parse('2026-10-13T05:05:06Z');
+  reopened.setTime(new Date(timeMs).toISOString());
+  const [pollId, poll] = [...reopened.timers.entries()].at(-1);
+  reopened.timers.delete(pollId);
+  await poll.fn();
+  assert.deepEqual(reopened.requests, ['getTrainCoach', 'getTrainCoach']);
+  assert.deepEqual(
+    reopened.memory.railWatch.data.map((row) => [row.date, row.coaches[0].count]),
+    [
+      ['14/10/2026', 7],
+      ['15/10/2026', 7],
+    ],
+  );
+  assert.equal(reopened.elements.statusText.textContent, 'Last check 12:05');
+  assert.equal(
+    reopened.elements.statusText.dataset.tip,
+    'Last check 13 Oct 2026, 12:05:08 Bangkok',
+  );
+
+  seatCount = 9;
+  timeMs = Date.parse('2026-10-13T05:20:00Z');
+  reopened.setTime(new Date(timeMs).toISOString());
+  await reopened.documentEvent('visibilitychange');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(reopened.elements.statusText.textContent, 'Last check 12:20');
+  assert.deepEqual(
+    reopened.memory.railWatch.data.map((row) => row.coaches[0].count),
+    [9, 9],
+  );
+
+  reopened.elements.pause.click();
+  timeMs = Date.parse('2026-10-13T05:40:00Z');
+  reopened.setTime(new Date(timeMs).toISOString());
+  reopened.elements.pause.click();
+  const resumeTimer = [...reopened.timers.values()].at(-1);
+  assert.equal(resumeTimer.delay, 0);
+});

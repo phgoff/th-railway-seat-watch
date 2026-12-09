@@ -1312,3 +1312,117 @@ test('round-trip watches reject multiple return dates before opening a booking',
   assert.match(result.error, /single return date/);
   assert.equal(h.urls.length, 0);
 });
+
+test('armed watch checks advance lastCheck, status text, tooltip and persisted state across polls and tabs', async () => {
+  const h = service();
+  let seats = 0;
+  const responses = {
+    getStation: [{ stationId: '341', stationNameEn: 'Hat Yai', stationNameTh: 'หาดใหญ่' }],
+    getTrip: [{ tripId: 'trip', trainNo: '170', departureTime: '18:20', arrivalTime: '10:50' }],
+    getTrainCoach: () => ({
+      results: [
+        {
+          coachId: '123',
+          coachNo: '24',
+          coachLayoutId: '4',
+          coachTypeId: '5',
+          coachClass: '3',
+          coachDesc: 'Class 3 fan',
+          availableSeatCount: seats,
+          coachSeats: [],
+        },
+      ],
+    }),
+  };
+  const baseRoute = {
+    origin: { id: '341', name: 'Hat Yai' },
+    destination: { id: '1679', name: 'Bangkok' },
+  };
+  const initialRow = {
+    date: '21/10/2026',
+    train: '170',
+    departure: '18:20',
+    arrival: '10:50',
+    coaches: [
+      { id: outboundChoice.coachId, class: '3', desc: 'Class 3 fan', count: 0, prices: [] },
+    ],
+  };
+  const sharedKey = JSON.stringify([2, '341', '1679', ['21/10/2026'], 'all']);
+  const saved = {
+    railWatchPassenger: passenger,
+    railWatchShared: {
+      key: sharedKey,
+      at: Date.parse('2026-10-13T04:55:00Z'),
+      scanAt: Date.parse('2026-10-13T04:55:00Z'),
+      updatedAt: Date.parse('2026-10-13T04:55:00Z'),
+      rows: [initialRow],
+    },
+    railWatch: {
+      schema: 2,
+      route: baseRoute,
+      from: '2026-10-21',
+      through: '2026-10-21',
+      interval: '300000',
+      lastCheck: '2026-10-13T04:55:00Z',
+      data: [initialRow],
+    },
+  };
+  const app = await dashboard({
+    now: '2026-10-13T05:00:00Z',
+    saved,
+    responses: (endpoint) =>
+      typeof responses[endpoint] === 'function' ? responses[endpoint]() : responses[endpoint],
+    handleMessage: async (message, storage) => {
+      if (message.type === 'rail-watch-alerts') return { ok: true };
+      const reply = await h.call(message);
+      if (reply.watch) await storage.set({ railWatchBookingWatch: reply.watch });
+      return reply;
+    },
+  });
+  await app.elements.launcher.onclick();
+  assert.equal(app.elements.statusText.textContent, 'Last check 11:55');
+  app.elements.bookingSetup.click();
+  await selectWatchChoice(app, 'outbound', outboundChoice);
+  app.setTime('2026-10-13T05:02:00Z');
+  h.clock(Date.parse('2026-10-13T05:02:00Z'));
+  await app.elements.armWatch.onclick();
+  assert.equal(app.elements.statusText.textContent, 'Last check 12:02');
+  assert.equal(app.elements.statusText.title, 'Last check 13 Oct 2026, 12:02:00 Bangkok');
+  assert.equal(app.elements.statusText.dataset.tip, 'Last check 13 Oct 2026, 12:02:00 Bangkok');
+  assert.equal(app.memory.railWatch.lastCheck, '2026-10-13T05:02:00.000Z');
+  assert.equal(app.elements.nextCheckText.textContent, 'Next 12:07:00');
+  assert.equal(app.memory.railWatchShared.at, Date.parse('2026-10-13T04:55:00Z'));
+  assert.equal(app.memory.railWatchShared.updatedAt, Date.parse('2026-10-13T05:02:00Z'));
+
+  app.setTime('2026-10-13T05:07:00Z');
+  h.clock(Date.parse('2026-10-13T05:07:00Z'));
+  const [timerId, pollTimer] = [...app.timers.entries()].at(-1);
+  app.timers.delete(timerId);
+  await pollTimer.fn();
+  assert.equal(app.elements.statusText.textContent, 'Last check 12:07');
+  assert.equal(app.memory.railWatch.lastCheck, '2026-10-13T05:07:00.000Z');
+  assert.equal(app.elements.nextCheckText.textContent, 'Next 12:12:00');
+
+  app.setTime('2026-10-13T05:25:00Z');
+  h.clock(Date.parse('2026-10-13T05:25:00Z'));
+  await app.documentEvent('visibilitychange');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(app.elements.statusText.textContent, 'Last check 12:25');
+  assert.equal(app.elements.nextCheckText.textContent, 'Next 12:30:00');
+
+  const peer = await dashboard({
+    now: '2026-10-13T05:25:00Z',
+    responses: {
+      getStation: [{ stationId: '341', stationNameEn: 'Hat Yai', stationNameTh: 'หาดใหญ่' }],
+    },
+    saved: {
+      ...saved,
+      railWatchBookingWatch: app.memory.railWatchBookingWatch,
+    },
+  });
+  await peer.elements.launcher.onclick();
+  assert.equal(peer.elements.statusText.textContent, 'Last check 11:55');
+  await peer.storage.set({ railWatchShared: app.memory.railWatchShared });
+  assert.equal(peer.elements.statusText.textContent, 'Last check 12:25');
+  assert.equal(peer.elements.nextCheckText.textContent, 'Next 12:30:00');
+});

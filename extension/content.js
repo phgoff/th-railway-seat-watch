@@ -498,6 +498,7 @@ const RailWatchWatch = globalThis.RailWatchWatch = {
   let routeResults = {};
   let sidebarCollapsed = false;
   let lastCheck = null;
+  let lastScanAt = null;
   let busy = false;
   let activeScan = null;
   let pendingDateCheck = false;
@@ -578,7 +579,12 @@ const RailWatchWatch = globalThis.RailWatchWatch = {
     if (changed) {
       data = [];
       lastCheck = null;
+      lastScanAt = null;
       selected = null;
+      if (route.origin && route.destination) {
+        delete routeResults[JSON.stringify([route.origin.id, route.destination.id, dataFilter])];
+      }
+      syncDateText();
     }
     return changed;
   }
@@ -715,10 +721,10 @@ const RailWatchWatch = globalThis.RailWatchWatch = {
         return data;
       },
       get cachedData() {
-        return (
-          routeResults[JSON.stringify([route.origin?.id, route.destination?.id, dataFilter])]
-            ?.data || []
-        );
+        return lastCheck
+          ? routeResults[JSON.stringify([route.origin?.id, route.destination?.id, dataFilter])]
+              ?.data || []
+          : [];
       },
       get selected() {
         return selected;
@@ -855,6 +861,7 @@ const RailWatchWatch = globalThis.RailWatchWatch = {
             }) +
             ' Bangkok'
           : $('statusText').textContent);
+    $('statusText').dataset.tip = $('statusText').title;
     const next = $('nextCheckText');
     let nextDescription;
     if (preview) {
@@ -903,6 +910,10 @@ const RailWatchWatch = globalThis.RailWatchWatch = {
       : '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>';
     updateAvailabilityNotice();
   }
+  function scheduleAnchor() {
+    if (watchActive()) return lastCheck ? Date.parse(lastCheck) : null;
+    return lastScanAt || (lastCheck ? Date.parse(lastCheck) : null);
+  }
   function schedule(checkedAt = null) {
     clearTimeout(timer);
     nextCheck = null;
@@ -925,6 +936,27 @@ const RailWatchWatch = globalThis.RailWatchWatch = {
     }
     status();
     renderWatch();
+  }
+  function syncSchedule() {
+    if (preview || document.hidden || shell.hidden) return;
+    if (updateDateBounds()) {
+      render();
+      paintHint();
+      persist();
+    }
+    if (paused || busy || !nextCheck) return;
+    const target = Math.max(nextCheck, cooldownUntil);
+    const remaining = Math.max(0, target - Date.now());
+    clearTimeout(timer);
+    if (remaining === 0) {
+      scan();
+      return;
+    }
+    if (target !== nextCheck) {
+      nextCheck = target;
+      status();
+    }
+    timer = setTimeout(scan, remaining);
   }
   function config() {
     const selectedDates = dates();
@@ -1658,6 +1690,7 @@ const RailWatchWatch = globalThis.RailWatchWatch = {
   $('loadReturn').onclick = async () => {
     if (busy || watchActive()) return;
     bookingError();
+    let loadError = false;
     try {
       const settings = config();
       const date = $('returnDate').value;
@@ -1678,12 +1711,13 @@ const RailWatchWatch = globalThis.RailWatchWatch = {
       if (!returnRows.length)
         bookingError('No return trains listed for this date. Choose another date.');
     } catch (error) {
+      loadError = true;
       bookingError('Could not load return trains: ' + error.message);
       failed(error);
     } finally {
       busy = false;
       setRouteDisabled(false);
-      schedule();
+      if (!loadError) schedule(scheduleAnchor());
       renderWatch();
     }
   };
@@ -1718,6 +1752,7 @@ const RailWatchWatch = globalThis.RailWatchWatch = {
         : []),
     ];
     const checks = [];
+    let verifiedAt = 0;
     for (const leg of legs) {
       const settings = {
         origin: leg.origin,
@@ -1738,9 +1773,26 @@ const RailWatchWatch = globalThis.RailWatchWatch = {
           const row = { date, train, coaches: result.coaches, checkedAt: result.checkedAt };
           rows.push(row);
           if (route.origin?.id === leg.origin && route.destination?.id === leg.destination) {
+            verifiedAt = Math.max(verifiedAt, Date.parse(result.checkedAt) || Date.now());
             const current = data.find((item) => item.date === date && item.train === train);
             if (current)
               Object.assign(current, { coaches: result.coaches, checkedAt: result.checkedAt });
+            else if (result.tripId) {
+              const cached = routeResults[
+                JSON.stringify([route.origin.id, route.destination.id, dataFilter])
+              ]?.data.find((item) => item.date === date && item.train === train);
+              data.push({
+                ...(cached || {
+                  date,
+                  train,
+                  tripId: result.tripId,
+                  departure: result.departure || '',
+                  arrival: result.arrival || '',
+                }),
+                coaches: result.coaches,
+                checkedAt: result.checkedAt,
+              });
+            }
           } else if (
             returnScope ===
             JSON.stringify([leg.origin, leg.destination, RailWatchBooking.day(date)])
@@ -1763,6 +1815,7 @@ const RailWatchWatch = globalThis.RailWatchWatch = {
         fresh: true,
       });
     }
+    if (verifiedAt) lastCheck = new Date(verifiedAt).toISOString();
     render();
     await persist();
     return checks;
@@ -1806,8 +1859,8 @@ const RailWatchWatch = globalThis.RailWatchWatch = {
       busy = false;
       $('refresh').disabled = false;
       setRouteDisabled(false);
-      schedule();
       if (checkError) failed(checkError);
+      else schedule();
       renderWatch();
     }
   }
@@ -1880,7 +1933,7 @@ const RailWatchWatch = globalThis.RailWatchWatch = {
     } finally {
       busy = false;
       setRouteDisabled(false);
-      schedule();
+      schedule(scheduleAnchor());
       renderWatch();
     }
   };
@@ -2050,6 +2103,7 @@ const RailWatchWatch = globalThis.RailWatchWatch = {
     } else {
       paused = true;
       clearTimeout(timer);
+      nextCheck = null;
       status(
         'Check stopped: ' +
           error.message +
@@ -2101,6 +2155,8 @@ const RailWatchWatch = globalThis.RailWatchWatch = {
     try {
       settings = config();
     } catch (error) {
+      clearTimeout(timer);
+      nextCheck = null;
       status(error.message);
       return;
     }
@@ -2122,9 +2178,12 @@ const RailWatchWatch = globalThis.RailWatchWatch = {
         },
         { force },
       );
+      const checkedAt = result.updatedAt || result.at;
+      const scannedAt = result.scanAt || result.at;
       data = result.rows;
       dataFilter = JSON.parse(result.key)[4];
-      lastCheck = new Date(result.at).toISOString();
+      lastCheck = new Date(checkedAt).toISOString();
+      lastScanAt = scannedAt;
       rememberResults(settings.dates);
       const sameDates = scanner.scopeKey(config()) === scanner.scopeKey(settings);
       if (!sameDates) restoreRouteResults(true);
@@ -2135,12 +2194,16 @@ const RailWatchWatch = globalThis.RailWatchWatch = {
         await sendWatchResult(settings, result.freshRows || result.rows, result.at);
       if (sameDates && !result.reused) await checkAlerts(settings, result.freshRows || result.rows);
       busy = false;
-      schedule(result.reused ? result.at : null);
-      if (result.reused)
-        $('statusText').title =
-          'Using the recent scan shared across tabs. ' + $('statusText').title;
+      activeScan = null;
+      schedule(result.reused ? scannedAt : null);
+      if (result.reused) {
+        const reusedTitle = 'Using the recent scan shared across tabs. ' + $('statusText').title;
+        $('statusText').title = reusedTitle;
+        $('statusText').dataset.tip = reusedTitle;
+      }
     } catch (error) {
       busy = false;
+      activeScan = null;
       failed(error);
     } finally {
       busy = false;
@@ -2227,10 +2290,11 @@ const RailWatchWatch = globalThis.RailWatchWatch = {
       .sort((a, b) => Date.parse(b.lastCheck) - Date.parse(a.lastCheck))[0];
     data = cached?.data || [];
     lastCheck = cached?.lastCheck || null;
+    lastScanAt = lastCheck ? Date.parse(lastCheck) : null;
     dataFilter = cached?.filter || requested;
     if (!preserveSelection) selected = null;
     renderAlertTrains();
-    schedule(lastCheck ? Date.parse(lastCheck) : null);
+    schedule(scheduleAnchor());
   }
   function changeRoute() {
     rememberResults();
@@ -2405,14 +2469,14 @@ const RailWatchWatch = globalThis.RailWatchWatch = {
     persist();
   });
   $('interval').addEventListener('change', () => {
-    schedule();
+    schedule(scheduleAnchor());
     persist();
   });
   $('refresh').onclick = () => scan(true);
   $('pause').onclick = () => {
     paused = !paused;
     if (paused) clearDateCheck();
-    schedule();
+    schedule(scheduleAnchor());
     render();
   };
   $('close').onclick = () => {
@@ -2450,7 +2514,7 @@ const RailWatchWatch = globalThis.RailWatchWatch = {
       root
         .querySelectorAll('[data-action="cadence"]')
         .forEach((button) => button.toggleAttribute('data-on', button === cadence));
-      schedule();
+      schedule(scheduleAnchor());
       persist();
       return;
     }
@@ -2640,6 +2704,7 @@ const RailWatchWatch = globalThis.RailWatchWatch = {
       if (row) {
         row.coaches = result.coaches;
         row.checkedAt = result.checkedAt;
+        lastCheck = result.checkedAt;
         render();
         await persist();
       }
@@ -2647,7 +2712,7 @@ const RailWatchWatch = globalThis.RailWatchWatch = {
         result.coaches.find((coach) => coach.id === button.dataset.bookCoach)?.count || 0;
       if (!result.available || available < profiles.length) {
         busy = false;
-        schedule();
+        schedule(scheduleAnchor());
         status(
           'This coach has ' +
             available +
@@ -2675,7 +2740,7 @@ const RailWatchWatch = globalThis.RailWatchWatch = {
       });
       if (opened?.error) throw Error(opened.error);
       busy = false;
-      schedule();
+      schedule(scheduleAnchor());
       if (opened?.message) status(opened.message);
     } catch (error) {
       busy = false;
@@ -2709,18 +2774,18 @@ const RailWatchWatch = globalThis.RailWatchWatch = {
         stationState = { status: 'ready', error: '' };
         if (['origin', 'destination'].includes(root.activeElement?.id))
           acPopulate(root.activeElement, root.activeElement.dataset.browse === 'true');
-        schedule(lastCheck ? Date.parse(lastCheck) : null);
+        schedule(scheduleAnchor());
       } catch (error) {
         stationState = { status: 'error', error: error.message };
         if (['origin', 'destination'].includes(root.activeElement?.id))
           acPopulate(root.activeElement, root.activeElement.dataset.browse === 'true');
         if (error.retryAt) failed(error);
         else {
-          schedule(lastCheck ? Date.parse(lastCheck) : null);
+          schedule(scheduleAnchor());
           status('Stations could not load. Use Retry in the station field.');
         }
       }
-    } else schedule(lastCheck ? Date.parse(lastCheck) : null);
+    } else schedule(scheduleAnchor());
   }
   runtime.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
@@ -2741,14 +2806,16 @@ const RailWatchWatch = globalThis.RailWatchWatch = {
     const shared = changes.railWatchShared?.newValue;
     if (shared && !busy) {
       try {
-        if (scanner.covers(shared, config())) {
+        const sharedAt = shared.updatedAt || shared.at;
+        if (scanner.covers(shared, config()) && sharedAt >= (Date.parse(lastCheck) || 0)) {
           data = shared.rows;
           dataFilter = JSON.parse(shared.key)[4];
-          lastCheck = new Date(shared.at).toISOString();
+          lastCheck = new Date(sharedAt).toISOString();
+          lastScanAt = shared.scanAt || shared.at;
           rememberResults(config().dates);
           renderAlertTrains();
           render();
-          schedule();
+          schedule(watchActive() ? sharedAt : lastScanAt);
         }
       } catch {}
     }
@@ -2822,6 +2889,7 @@ const RailWatchWatch = globalThis.RailWatchWatch = {
         dataFilter = saved.dataFilter || saved.filter || 'all';
         routeResults = saved.routeResults || {};
         lastCheck = saved.schema === 2 ? saved.lastCheck : null;
+        lastScanAt = lastCheck ? Date.parse(lastCheck) : null;
         selected = saved.selected || null;
         dismissedWatchId = saved.dismissedWatchId || null;
         for (const id of ['from', 'through', 'interval']) if (saved[id]) $(id).value = saved[id];
@@ -2848,16 +2916,18 @@ const RailWatchWatch = globalThis.RailWatchWatch = {
           button.toggleAttribute('data-on', button.dataset.val === selectedCadence),
         );
       const shared = stored.railWatchShared;
+      const sharedAt = shared ? shared.updatedAt || shared.at : 0;
       if (
         shared &&
         route.origin &&
         route.destination &&
         scanner.covers(shared, config()) &&
-        shared.at >= (Date.parse(lastCheck) || 0)
+        sharedAt >= (Date.parse(lastCheck) || 0)
       ) {
         data = shared.rows;
         dataFilter = JSON.parse(shared.key)[4];
-        lastCheck = new Date(shared.at).toISOString();
+        lastCheck = new Date(sharedAt).toISOString();
+        lastScanAt = shared.scanAt || shared.at;
       }
     } catch (error) {
       console.error('Could not restore seat dashboard preferences', error);
@@ -2873,6 +2943,9 @@ const RailWatchWatch = globalThis.RailWatchWatch = {
   syncDateText();
   window.addEventListener('resize', fitMatrix);
   window.addEventListener('load', fitMatrix);
+  document.addEventListener('visibilitychange', syncSchedule);
+  window.addEventListener('focus', syncSchedule);
+  window.addEventListener('online', syncSchedule);
   document.fonts?.ready.then(fitMatrix);
   root.addEventListener(
     'scroll',

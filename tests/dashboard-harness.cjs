@@ -18,7 +18,9 @@ async function dashboard({
     timers = new Map(),
     storageListeners = [];
   const documentListeners = {},
+    windowListeners = {},
     documentEvents = [];
+  let documentHidden = false;
   let timerId = 0;
   class Element {
     constructor(id = '') {
@@ -190,6 +192,9 @@ async function dashboard({
               ? login
               : null
             : {},
+      get hidden() {
+        return documentHidden;
+      },
       addEventListener(type, fn) {
         (documentListeners[type] ||= []).push(fn);
       },
@@ -205,7 +210,11 @@ async function dashboard({
         return element;
       },
     },
-    window: { addEventListener() {} },
+    window: {
+      addEventListener(type, fn) {
+        (windowListeners[type] ||= []).push(fn);
+      },
+    },
     location: { search: '', pathname },
     CustomEvent: class {
       constructor(type, options) {
@@ -253,8 +262,13 @@ async function dashboard({
     storage: runtime.storage.local,
     documentEvents,
     async documentEvent(type, detail) {
-      for (const fn of documentListeners[type] || []) await fn({ detail: JSON.stringify(detail) });
+      for (const fn of documentListeners[type] || [])
+        await fn(detail === undefined ? {} : { detail: JSON.stringify(detail) });
     },
+    async windowEvent(type) {
+      for (const fn of windowListeners[type] || []) await fn({});
+    },
+    setHidden: (value) => (documentHidden = Boolean(value)),
     elements,
     filters,
     palettes,

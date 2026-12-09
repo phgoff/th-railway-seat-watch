@@ -291,7 +291,9 @@ globalThis.RailWatchRenderers = ({ root, $, escape, dates, key, match, state }) 
     root
       .querySelectorAll('.mx-cell[data-date="' + date + '"][data-train="' + train + '"]')
       .forEach((cell) => cell.setAttribute('aria-pressed', 'true'));
-    const row = state.data.find((item) => item.date === date && item.train === train);
+    const row =
+      state.data.find((item) => item.date === date && item.train === train) ||
+      (state.cachedData || []).find((item) => item.date === date && item.train === train);
     const dt = parseDMY(date);
     const header =
       '<header class="dt-head"><h3>Train ' +

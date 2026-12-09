@@ -153,12 +153,14 @@
           if (
             !force &&
             covers(shared, config) &&
+            now() >= shared.at &&
             now() - shared.at < Math.max(300000, config.interval)
           )
             return { ...shared, reused: true };
           const rows = [],
             freshRows = [],
-            checked = [];
+            checked = [],
+            updatedChecked = [];
           let reusedDates = 0;
           for (const date of config.dates) {
             progress(date, rows.length);
@@ -180,6 +182,7 @@
                 ),
               );
               checked.push(cached.at);
+              updatedChecked.push(cached.updatedAt || cached.at);
               reusedDates++;
               continue;
             }
@@ -214,19 +217,25 @@
             await Promise.all(Array.from({ length: Math.min(2, tripsToCheck.length) }, worker));
             if (error) throw error;
             const dateRows = orderedRows.filter(Boolean);
+            const scanDone = now();
             const at = dateRows.reduce(
               (oldest, row) => Math.min(oldest, Date.parse(row.checkedAt)),
-              now(),
+              scanDone,
             );
             entry.scans ||= {};
-            entry.scans[config.filter] = { at, rows: dateRows };
+            entry.scans[config.filter] = { at, updatedAt: scanDone, rows: dateRows };
             rows.push(...dateRows);
             freshRows.push(...dateRows);
             checked.push(at);
+            updatedChecked.push(scanDone);
           }
+          const at = Math.min(now(), ...checked);
+          const scanAt = Math.max(at, ...updatedChecked);
           const result = {
             key,
-            at: Math.min(now(), ...checked),
+            at,
+            scanAt,
+            updatedAt: scanAt,
             rows,
             ...(reusedDates === config.dates.length ? { reused: true } : { freshRows }),
           };
@@ -248,7 +257,8 @@
               ? c.id === coach.id
               : c.class === coach.class && c.type === coach.type && c.air === coach.air,
           );
-          const checkedAt = new Date(now()).toISOString();
+          const verifiedAt = now();
+          const checkedAt = new Date(verifiedAt).toISOString();
           const shared = state.railWatchShared;
           const sharedScope = shared ? JSON.parse(shared.key) : null;
           if (sharedScope?.[1] === config.origin && sharedScope[2] === config.destination) {
@@ -256,10 +266,18 @@
             if (row) {
               row.coaches = rows;
               row.checkedAt = checkedAt;
+              shared.updatedAt = verifiedAt;
               await storage.set({ railWatchShared: shared });
             }
           }
-          return { available: !!selected && selected.count > 0, coaches: rows, checkedAt };
+          return {
+            available: !!selected && selected.count > 0,
+            coaches: rows,
+            checkedAt,
+            tripId: String(trip.tripId),
+            departure: trip.departureTime,
+            arrival: trip.arrivalTime,
+          };
         });
       },
       stations() {

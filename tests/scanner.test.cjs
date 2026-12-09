@@ -438,3 +438,70 @@ test('simultaneous rate limits count once, retain the longest retry and block th
   assert.deepEqual(h.state.railWatchCooldown, { until: 1900000, failures: 1 });
   assert.equal(h.calls.length, 3);
 });
+
+test('multi-date and mixed-cache scans track oldest cache age separately from latest update time, and backward clock never reuses stale cache', async () => {
+  let step = 0;
+  const h = setup({
+    handleRequest(endpoint, params) {
+      if (endpoint === 'getTrip')
+        return {
+          errorCode: 'S_SUCCESS',
+          data: [{ tripId: params.dateStart, trainNo: '38' }],
+        };
+      step++;
+      h.advance(step === 1 ? 2000 : 4000);
+      return {
+        errorCode: 'S_SUCCESS',
+        data: {
+          results: [
+            {
+              coachId: '116',
+              coachClass: '1',
+              coachSeatTypeEn: 'Sleeping Coach',
+              coachAirTypeEn: 'Air Coach',
+              availableSeatCount: step,
+              coachSeats: [],
+            },
+          ],
+        },
+      };
+    },
+  });
+  const scanner = h.make();
+  const twoDays = { ...h.config, dates: ['20/10/2026', '21/10/2026'] };
+  const initial = await scanner.scan(twoDays);
+  assert.equal(initial.at, 1002000);
+  assert.equal(initial.scanAt, 1006000);
+  assert.equal(initial.updatedAt, 1006000);
+
+  h.advance(60000);
+  const reused = await scanner.scan(twoDays);
+  assert.equal(reused.reused, true);
+  assert.equal(reused.at, 1002000);
+  assert.equal(reused.scanAt, 1006000);
+  assert.equal(reused.updatedAt, 1006000);
+
+  const extended = await scanner.scan({
+    ...h.config,
+    dates: ['20/10/2026', '21/10/2026', '22/10/2026'],
+  });
+  assert.equal(extended.at, 1002000);
+  assert.equal(extended.scanAt, 1070000);
+  assert.equal(extended.updatedAt, 1070000);
+
+  h.advance(30000);
+  const verified = await scanner.verify(h.config, '20/10/2026', '38', { id: '116|||' });
+  assert.equal(verified.tripId, '20/10/2026');
+  assert.equal(h.state.railWatchShared.at, 1002000);
+  assert.equal(h.state.railWatchShared.scanAt, 1070000);
+  assert.equal(h.state.railWatchShared.updatedAt, 1104000);
+
+  h.advance(-200000);
+  const callsBeforeBackwardsClock = h.calls.length;
+  const afterBackwardsClock = await scanner.scan({
+    ...h.config,
+    dates: ['20/10/2026', '21/10/2026', '22/10/2026'],
+  });
+  assert.equal(afterBackwardsClock.reused, undefined);
+  assert.ok(h.calls.length > callsBeforeBackwardsClock);
+});
